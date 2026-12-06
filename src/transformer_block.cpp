@@ -200,7 +200,7 @@ TransformerBlock::TransformerBlock(
           -initialization_scale,
           initialization_scale)) {}
 
-Tensor TransformerBlock::forward(const Tensor& input) const {
+Tensor TransformerBlock::forward(const Tensor& input, std::span<const std::uint32_t> segment_starts) const {
     validate_parameters();
     if (input.rank() != 3 || input.shape()[2] != embedding_dim()) {
         throw std::invalid_argument(
@@ -208,7 +208,7 @@ Tensor TransformerBlock::forward(const Tensor& input) const {
     }
 
     const Tensor normalized_attention = norm1_.forward(input);
-    const Tensor attention_output = attention_.forward(normalized_attention);
+    const Tensor attention_output = attention_.forward(normalized_attention, segment_starts);
     const Tensor residual = input + attention_output;
 
     const Tensor normalized_mlp = norm2_.forward(residual);

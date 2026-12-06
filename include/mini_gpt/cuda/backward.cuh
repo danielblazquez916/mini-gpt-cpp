@@ -16,7 +16,7 @@ float cross_entropy(
     std::size_t batch_size,
     std::size_t seq_len,
     std::size_t vocab_size,
-    std::size_t valid_positions);
+    std::size_t valid_positions, double multiplier = 1.0);
 
 void linear_backward(
     const float* input,
@@ -37,7 +37,7 @@ void embedding_backward(
     std::size_t seq_len,
     std::size_t embedding_dim,
     std::size_t vocab_size,
-    std::size_t max_seq_len);
+    std::size_t max_seq_len, const std::uint32_t* starts = nullptr);
 
 void layer_norm_backward(
     const float* input,
@@ -81,6 +81,7 @@ void adamw_update(
     std::size_t step);
 
 [[nodiscard]] bool all_finite(const float* values, std::size_t size);
+[[nodiscard]] bool all_finite(const std::vector<std::pair<const float*, std::size_t>>& arrays);
 void scale(float* values, std::size_t size, float factor);
 void add_to(float* target, const float* source, std::size_t size);
 double gradient_global_norm(const std::vector<std::pair<const float*, std::size_t>>& gradients);

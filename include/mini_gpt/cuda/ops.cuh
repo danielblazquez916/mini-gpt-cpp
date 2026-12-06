@@ -39,7 +39,7 @@ void embedding(
     std::size_t embedding_dim,
     std::size_t vocab_size,
     std::size_t max_seq_len,
-    bool include_positions);
+    bool include_positions, const std::uint32_t* starts = nullptr);
 
 void layer_norm(
     const float* input,
@@ -80,7 +80,7 @@ void causal_attention(
     std::size_t num_heads,
     std::size_t seq_len,
     std::size_t head_dim,
-    bool return_logits);
+    bool return_logits, const std::uint32_t* starts = nullptr);
 
 }  // namespace mini_gpt::cuda
 

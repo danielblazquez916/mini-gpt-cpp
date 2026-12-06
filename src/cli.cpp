@@ -6,14 +6,41 @@
 #include <sstream>
 #include <stdexcept>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
 namespace mini_gpt::cli {
 
 Arguments collect_arguments(int argc, char** argv) {
     Arguments args;
+#ifdef _WIN32
+    // MSVC's narrow argv uses the active ANSI codepage, even with /utf-8.
+    // Decode the native command line so prompts and system messages remain UTF-8.
+    static_cast<void>(argc);
+    static_cast<void>(argv);
+    int count = 0;
+    auto** wide = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (wide == nullptr) throw std::runtime_error("Cannot read Unicode command line");
+    try {
+        for (int i = 0; i < count; ++i) {
+            const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[i], -1, nullptr, 0, nullptr, nullptr);
+            if (bytes == 0) throw std::runtime_error("Invalid Unicode command line");
+            std::string text(static_cast<std::size_t>(bytes), '\0');
+            if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[i], -1, text.data(), bytes, nullptr, nullptr) == 0)
+                throw std::runtime_error("Cannot encode UTF-8 command line");
+            text.pop_back();
+            args.push_back(std::move(text));
+        }
+    } catch (...) { LocalFree(wide); throw; }
+    LocalFree(wide);
+#else
     args.reserve(argc);
     for (int i = 0; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
+#endif
     return args;
 }
 

@@ -11,6 +11,7 @@ void deallocate_device(void* pointer, std::size_t bytes);
 [[nodiscard]] std::size_t live_device_bytes();
 [[nodiscard]] std::size_t peak_live_device_bytes();
 void reset_peak_live_device_bytes();
+void trim_device_cache(std::size_t maximum_unused_bytes);
 
 }  // namespace mini_gpt::cuda
 

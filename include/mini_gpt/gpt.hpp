@@ -65,14 +65,17 @@ public:
     [[nodiscard]] Tensor forward(
         std::span<const TokenId> token_ids,
         std::size_t batch_size,
-        std::size_t seq_len) const;
+        std::size_t seq_len,
+        std::span<const std::uint32_t> segment_starts = {}) const;
 
     float backward(
         std::span<const TokenId> token_ids,
         std::size_t batch_size,
         std::size_t seq_len,
         std::span<const std::uint32_t> targets,
-        std::span<const std::uint8_t> mask = {});
+        std::span<const std::uint8_t> mask = {},
+        std::span<const std::uint32_t> segment_starts = {},
+        double gradient_multiplier = 1.0);
 
     // Devuelve solo los tokens nuevos, incluido el especial que detenga la generación.
     [[nodiscard]] std::vector<TokenId> generate(
@@ -123,7 +126,8 @@ private:
     [[nodiscard]] Tensor forward_features(
         std::span<const TokenId> token_ids,
         std::size_t batch_size,
-        std::size_t seq_len) const;
+        std::size_t seq_len,
+        std::span<const std::uint32_t> segment_starts) const;
     void validate_parameters() const;
 
     Embedding embedding_;

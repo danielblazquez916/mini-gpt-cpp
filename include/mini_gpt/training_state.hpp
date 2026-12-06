@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <string>
+#include <map>
 
 namespace mini_gpt {
 
@@ -15,6 +16,7 @@ struct TrainingState {
     std::size_t epoch = 0;
     std::size_t processed_tokens = 0;
     DataLoaderState data;
+    std::map<std::string, std::string> configuration;
 };
 
 void save_training_state(const std::filesystem::path& path, const TrainingState& state);

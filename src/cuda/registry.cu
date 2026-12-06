@@ -125,11 +125,11 @@ void sync_host(const void* host) {
     }
 }
 
-void mark_host_modified(const void* host) {
+void mark_host_modified(const void* host, bool retained_alias) {
     const auto it = entries.find(host);
     if (it != entries.end()) {
         it->second.host_dirty = true;
-        it->second.host_mutable = true;
+        it->second.host_mutable = it->second.host_mutable || retained_alias;
         it->second.device_dirty = false;
     }
 }
@@ -139,7 +139,10 @@ void mark_device_modified(void* host) {
     if (it != entries.end()) {
         it->second.device_dirty = true;
         it->second.host_dirty = false;
-        it->second.host_mutable = false;
+        // Escaped spans/references cannot be revoked or observed for writes. Keep their
+        // backing memory current now, so a later host write cannot overwrite stale data
+        // or disappear on the next device read. Internal writes do not escape an alias.
+        if (it->second.host_mutable) sync_host(host);
     }
 }
 

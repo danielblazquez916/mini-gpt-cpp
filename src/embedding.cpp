@@ -1,4 +1,5 @@
 #include "mini_gpt/embedding.hpp"
+#include "mini_gpt/segments.hpp"
 
 #ifdef MINI_GPT_ENABLE_CUDA
 #include "mini_gpt/cuda/ops.cuh"
@@ -213,7 +214,9 @@ Tensor Embedding::token_forward(
 Tensor Embedding::forward(
     std::span<const TokenId> token_ids,
     std::size_t batch_size,
-    std::size_t seq_len) const {
+    std::size_t seq_len,
+    std::span<const std::uint32_t> segment_starts) const {
+    validate_segments(segment_starts, batch_size, seq_len);
 #ifdef MINI_GPT_ENABLE_CUDA
     validate_shapes();
     validate_batch(token_ids.size(), batch_size, seq_len, max_seq_len_);
@@ -233,7 +236,7 @@ Tensor Embedding::forward(
         embedding_dim_,
         vocab_size_,
         max_seq_len_,
-        true);
+        true, segment_starts.empty() ? nullptr : segment_starts.data());
     return output;
 #else
     Tensor output = token_forward(token_ids, batch_size, seq_len);
@@ -244,7 +247,8 @@ Tensor Embedding::forward(
         for (std::size_t position = 0; position < seq_len; ++position) {
             const std::size_t output_offset =
                 (batch * seq_len + position) * embedding_dim_;
-            const std::size_t position_offset = position * embedding_dim_;
+            const auto start = segment_starts.empty() ? 0 : segment_starts[batch * seq_len + position];
+            const std::size_t position_offset = (position - start) * embedding_dim_;
             for (std::size_t dimension = 0; dimension < embedding_dim_; ++dimension) {
                 output_data[output_offset + dimension] +=
                     positions[position_offset + dimension];

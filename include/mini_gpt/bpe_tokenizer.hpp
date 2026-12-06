@@ -36,8 +36,12 @@ public:
 
     using TrainProgress = std::function<void(std::size_t learned, std::size_t target)>;
     void train(std::string_view corpus, TrainProgress progress = {});
+    // Independent ordinary-text segments; never merge across message boundaries.
+    void train_segments(std::span<const std::string> segments, TrainProgress progress = {});
 
     [[nodiscard]] std::vector<TokenId> encode(std::string_view text) const;
+    // Literal text, including strings that look like control tokens.
+    [[nodiscard]] std::vector<TokenId> encode_text(std::string_view text) const;
     [[nodiscard]] std::string decode(std::span<const TokenId> ids) const;
 
     void save(const std::filesystem::path& path) const;
@@ -58,6 +62,8 @@ private:
 
     [[nodiscard]] static std::size_t validate_max_vocab_size(std::size_t size);
     void reset_to_base();
+    void learn_merges(std::vector<std::vector<TokenId>>& sequences,
+        std::span<const std::uint64_t> frequencies, TrainProgress progress);
     void append_encoded(std::string_view text, std::vector<TokenId>& output) const;
 
     std::size_t max_vocab_size_;

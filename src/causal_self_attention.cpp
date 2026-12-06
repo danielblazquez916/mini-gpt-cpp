@@ -1,4 +1,5 @@
 #include "mini_gpt/causal_self_attention.hpp"
+#include "mini_gpt/segments.hpp"
 
 #ifdef MINI_GPT_ENABLE_CUDA
 #include "mini_gpt/cuda/ops.cuh"
@@ -237,14 +238,15 @@ CausalSelfAttention::CausalSelfAttention(
     head_dim_ = embedding_dim_ / num_heads_;
 }
 
-Tensor CausalSelfAttention::forward(const Tensor& input) const {
-    AttentionForwardResult result = forward_with_details(input, false);
+Tensor CausalSelfAttention::forward(const Tensor& input, std::span<const std::uint32_t> segment_starts) const {
+    AttentionForwardResult result = forward_with_details(input, false, segment_starts);
     return std::move(result.output);
 }
 
 AttentionForwardResult CausalSelfAttention::forward_with_details(
     const Tensor& input,
-    bool include_logits) const {
+    bool include_logits,
+    std::span<const std::uint32_t> segment_starts) const {
     validate_parameter_shapes();
     if (input.rank() != 3 || input.shape()[2] != embedding_dim_) {
         throw std::invalid_argument(
@@ -254,7 +256,7 @@ AttentionForwardResult CausalSelfAttention::forward_with_details(
     Tensor queries = split_heads(linear(input, q_weights_), num_heads_, head_dim_);
     Tensor keys = split_heads(linear(input, k_weights_), num_heads_, head_dim_);
     Tensor values = split_heads(linear(input, v_weights_), num_heads_, head_dim_);
-    return attend(std::move(queries), std::move(keys), std::move(values), include_logits);
+    return attend(std::move(queries), std::move(keys), std::move(values), include_logits, segment_starts);
 }
 
 AttentionForwardResult CausalSelfAttention::forward_from_qkv(
@@ -275,9 +277,11 @@ AttentionForwardResult CausalSelfAttention::attend(
     Tensor queries,
     Tensor keys,
     Tensor values,
-    bool include_logits) const {
+    bool include_logits,
+    std::span<const std::uint32_t> segment_starts) const {
     const std::size_t batch_size = queries.shape()[0];
     const std::size_t seq_len = queries.shape()[2];
+    validate_segments(segment_starts, batch_size, seq_len);
     Tensor logits = include_logits
         ? Tensor::zeros({batch_size, num_heads_, seq_len, seq_len})
         : Tensor::zeros({0});
@@ -309,7 +313,7 @@ AttentionForwardResult CausalSelfAttention::attend(
         num_heads_,
         seq_len,
         head_dim_,
-        include_logits);
+        include_logits, segment_starts.empty() ? nullptr : segment_starts.data());
 #else
     const float scale = 1.0F / std::sqrt(static_cast<float>(head_dim_));
     std::vector<float> scores(seq_len);
@@ -323,7 +327,8 @@ AttentionForwardResult CausalSelfAttention::attend(
                 
                 // Esta condición garantiza que cada token solo 
                 // pueda atender a sí mismo y a los tokens anteriores.
-                for (std::size_t key = 0; key <= query; ++key) {
+                const auto start = segment_starts.empty() ? 0 : segment_starts[batch * seq_len + query];
+                for (std::size_t key = start; key <= query; ++key) {
                     const std::size_t key_offset =
                         ((batch * num_heads_ + head) * seq_len + key) * head_dim_;
                     float score = 0.0F;
@@ -337,17 +342,17 @@ AttentionForwardResult CausalSelfAttention::attend(
                     }
                 }
 
-                float maximum = scores[0];
-                for (std::size_t key = 1; key <= query; ++key) {
+                float maximum = scores[start];
+                for (std::size_t key = start + 1; key <= query; ++key) {
                     maximum = std::max(maximum, scores[key]);
                 }
                 float denominator = 0.0F;
-                for (std::size_t key = 0; key <= query; ++key) {
+                for (std::size_t key = start; key <= query; ++key) {
                     const float weight = std::exp(scores[key] - maximum);
                     probability_data[probability_offset + key] = weight;
                     denominator += weight;
                 }
-                for (std::size_t key = 0; key <= query; ++key) {
+                for (std::size_t key = start; key <= query; ++key) {
                     const float weight =
                         probability_data[probability_offset + key] / denominator;
                     probability_data[probability_offset + key] = weight;

@@ -263,9 +263,10 @@ GPT::GPT(
 Tensor GPT::forward(
     std::span<const TokenId> token_ids,
     std::size_t batch_size,
-    std::size_t seq_len) const {
+    std::size_t seq_len,
+    std::span<const std::uint32_t> segment_starts) const {
     validate_parameters();
-    return linear(forward_features(token_ids, batch_size, seq_len), output_weights_);
+    return linear(forward_features(token_ids, batch_size, seq_len, segment_starts), output_weights_);
 }
 
 std::vector<GPT::TokenId> GPT::generate(
@@ -318,7 +319,7 @@ std::vector<GPT::TokenId> GPT::generate(
         const TokenId stop_id = config.stop_condition == StopCondition::end_of_turn
             ? BPETokenizer::eot_id
             : BPETokenizer::end_id;
-        if (next == stop_id) {
+        if (next == stop_id || (config.stop_condition == StopCondition::end_of_turn && next == BPETokenizer::end_id)) {
             break;
         }
     }
@@ -676,10 +677,11 @@ const GPTGradients& GPT::gradients() const noexcept {
 Tensor GPT::forward_features(
     std::span<const TokenId> token_ids,
     std::size_t batch_size,
-    std::size_t seq_len) const {
-    Tensor hidden = embedding_.forward(token_ids, batch_size, seq_len);
+    std::size_t seq_len,
+    std::span<const std::uint32_t> segment_starts) const {
+    Tensor hidden = embedding_.forward(token_ids, batch_size, seq_len, segment_starts);
     for (const TransformerBlock& block : blocks_) {
-        hidden = block.forward(hidden);
+        hidden = block.forward(hidden, segment_starts);
     }
     return final_norm_.forward(hidden);
 }

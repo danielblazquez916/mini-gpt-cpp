@@ -23,7 +23,8 @@ void* alias_for_buffer(void* buffer);
 void set_alias(void* buffer, void* device);
 void clear_alias(void* buffer);
 void sync_host(const void* host);
-void mark_host_modified(const void* host);
+// Retained mutable aliases remain valid until the owning Tensor is destroyed/moved.
+void mark_host_modified(const void* host, bool retained_alias = false);
 void mark_device_modified(void* host);
 
 }  // namespace mini_gpt::cuda

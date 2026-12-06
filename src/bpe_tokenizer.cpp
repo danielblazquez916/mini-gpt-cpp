@@ -7,6 +7,8 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <queue>
+#include <unordered_set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -186,36 +188,101 @@ void BPETokenizer::train(std::string_view corpus, TrainProgress progress) {
         [&](std::string_view text) { sequences.push_back(byte_sequence(text)); },
         [](TokenId) {});
 
+    learn_merges(sequences, {}, std::move(progress));
+}
+
+void BPETokenizer::train_segments(std::span<const std::string> segments, TrainProgress progress) {
+    reset_to_base();
+    std::map<std::string, std::uint64_t> counts;
+    for (const auto& segment : segments) if (!segment.empty()) ++counts[segment];
+    std::vector<std::vector<TokenId>> sequences;
+    std::vector<std::uint64_t> frequencies;
+    for (const auto& [text, count] : counts) {
+        sequences.push_back(byte_sequence(text));
+        frequencies.push_back(count);
+    }
+    learn_merges(sequences, frequencies, std::move(progress));
+}
+
+void BPETokenizer::learn_merges(std::vector<std::vector<TokenId>>& sequences,
+    std::span<const std::uint64_t> frequencies, TrainProgress progress) {
+    if (vocabulary_.size() == max_vocab_size_ || sequences.empty()) return;
+    // Maintain counts and occurrence positions incrementally. The old full-corpus
+    // recount per merge is prohibitively expensive for multi-MB article corpora.
+    constexpr auto none = std::numeric_limits<std::uint32_t>::max();
+    struct Node { TokenId token; std::uint32_t previous, next, sequence; };
+    struct Occurrences { std::uint64_t count = 0; std::vector<std::uint32_t> positions; };
+    struct Candidate {
+        std::uint64_t count; Pair pair;
+        bool operator<(const Candidate& other) const {
+            return count != other.count ? count < other.count : pair > other.pair;
+        }
+    };
+    std::size_t total = 0;
+    for (const auto& sequence : sequences) {
+        if (sequence.size() >= none - total) throw std::length_error("BPE training subset exceeds uint32 node capacity");
+        total += sequence.size();
+    }
+    std::vector<Node> nodes; nodes.reserve(total);
+    std::unordered_map<Pair, Occurrences, PairHash> pairs;
+    for (std::size_t s = 0; s < sequences.size(); ++s) {
+        const auto& sequence = sequences[s];
+        const auto start = static_cast<std::uint32_t>(nodes.size());
+        for (std::size_t i = 0; i < sequence.size(); ++i) {
+            const auto position = static_cast<std::uint32_t>(nodes.size());
+            nodes.push_back({sequence[i], i ? position - 1 : none,
+                i + 1 < sequence.size() ? position + 1 : none, static_cast<std::uint32_t>(s)});
+            if (i + 1 < sequence.size()) {
+                auto& pair = pairs[{sequence[i], sequence[i + 1]}];
+                pair.count += frequencies.empty() ? 1 : frequencies[s];
+                pair.positions.push_back(start + static_cast<std::uint32_t>(i));
+            }
+        }
+    }
+    sequences.clear(); sequences.shrink_to_fit();
+    std::priority_queue<Candidate> candidates;
+    for (const auto& [pair, occurrences] : pairs) candidates.push({occurrences.count, pair});
     while (vocabulary_.size() < max_vocab_size_) {
-        std::map<Pair, std::uint64_t> pair_counts;
-        for (const auto& sequence : sequences) {
-            for (std::size_t i = 0; i + 1 < sequence.size(); ++i) {
-                ++pair_counts[{sequence[i], sequence[i + 1]}];
-            }
-        }
-        if (pair_counts.empty()) {
-            break;
-        }
-
-        auto best = pair_counts.begin();
-        for (auto it = std::next(best); it != pair_counts.end(); ++it) {
-            if (it->second > best->second) {
-                best = it;
-            }
-        }
-
-        const Merge merge{best->first.first, best->first.second};
+        while (!candidates.empty() && (candidates.top().count == 0 || pairs.at(candidates.top().pair).count != candidates.top().count)) candidates.pop();
+        if (candidates.empty()) break;
+        const auto best = candidates.top().pair; candidates.pop();
+        const Merge merge{best.first, best.second};
         const TokenId result_id = static_cast<TokenId>(vocabulary_.size());
         std::string merged_token = vocabulary_[merge.left];
         merged_token += vocabulary_[merge.right];
 
         vocabulary_.push_back(std::move(merged_token));
-        merge_ranks_.emplace(best->first, merges_.size());
+        merge_ranks_.emplace(best, merges_.size());
         merges_.push_back(merge);
-
-        for (auto& sequence : sequences) {
-            apply_merge(sequence, merge, result_id);
+        auto positions = std::move(pairs.at(best).positions);
+        std::sort(positions.begin(), positions.end()); // Left-to-right overlapping-pair semantics.
+        std::unordered_set<Pair, PairHash> changed;
+        const auto remove_pair = [&](std::uint32_t position) {
+            if (position == none || nodes[position].next == none) return;
+            const auto& node = nodes[position];
+            const Pair pair{node.token, nodes[node.next].token};
+            pairs.at(pair).count -= frequencies.empty() ? 1 : frequencies[node.sequence];
+            changed.insert(pair);
+        };
+        const auto add_pair = [&](std::uint32_t position) {
+            if (position == none || nodes[position].next == none) return;
+            const auto& node = nodes[position];
+            const Pair key{node.token, nodes[node.next].token};
+            auto& pair = pairs[key];
+            pair.count += frequencies.empty() ? 1 : frequencies[node.sequence];
+            pair.positions.push_back(position); changed.insert(key);
+        };
+        for (auto position : positions) {
+            auto& left = nodes[position];
+            if (left.token != merge.left || left.next == none || nodes[left.next].token != merge.right) continue;
+            auto& right = nodes[left.next];
+            remove_pair(left.previous); remove_pair(position); remove_pair(left.next);
+            left.token = result_id; left.next = right.next;
+            if (right.next != none) nodes[right.next].previous = position;
+            right.token = none; right.next = none; right.previous = none;
+            add_pair(left.previous); add_pair(position);
         }
+        for (const auto& pair : changed) if (pairs.at(pair).count) candidates.push({pairs.at(pair).count, pair});
         if (progress) {
             progress(merges_.size(), max_vocab_size_ - base_vocabulary_size);
         }
@@ -229,6 +296,12 @@ std::vector<BPETokenizer::TokenId> BPETokenizer::encode(std::string_view text) c
         text,
         [&](std::string_view normal) { append_encoded(normal, output); },
         [&](TokenId special) { output.push_back(special); });
+    return output;
+}
+
+std::vector<BPETokenizer::TokenId> BPETokenizer::encode_text(std::string_view text) const {
+    std::vector<TokenId> output;
+    append_encoded(text, output);
     return output;
 }
 
@@ -381,6 +454,35 @@ void BPETokenizer::reset_to_base() {
 }
 
 void BPETokenizer::append_encoded(std::string_view text, std::vector<TokenId>& output) const {
+    if (text.size() > 256) {
+        // Local updates, ordered by merge rank then original position. Equivalent
+        // to applying all occurrences of the lowest-ranked pair left to right.
+        const auto none = text.size();
+        struct Node { TokenId token; std::size_t previous, next; };
+        std::vector<Node> nodes; nodes.reserve(text.size());
+        for (std::size_t i = 0; i < text.size(); ++i)
+            nodes.push_back({static_cast<unsigned char>(text[i]), i ? i - 1 : none, i + 1});
+        using Entry = std::pair<std::size_t, std::size_t>;
+        std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> heap;
+        const auto add = [&](std::size_t i) {
+            if (i == none || nodes[i].next == none) return;
+            auto found = merge_ranks_.find({nodes[i].token, nodes[nodes[i].next].token});
+            if (found != merge_ranks_.end()) heap.emplace(found->second, i);
+        };
+        for (std::size_t i = 0; i < nodes.size(); ++i) add(i);
+        while (!heap.empty()) {
+            const auto [rank, i] = heap.top(); heap.pop();
+            auto& left = nodes[i];
+            if (left.next == none || left.token != merges_[rank].left || nodes[left.next].token != merges_[rank].right) continue;
+            auto& right = nodes[left.next];
+            left.token = static_cast<TokenId>(base_vocabulary_size + rank); left.next = right.next;
+            if (right.next != none) nodes[right.next].previous = i;
+            right.token = std::numeric_limits<TokenId>::max(); right.next = none; right.previous = none;
+            add(left.previous); add(i);
+        }
+        for (std::size_t i = 0; i != none; i = nodes[i].next) output.push_back(nodes[i].token);
+        return;
+    }
     std::vector<TokenId> sequence = byte_sequence(text);
     while (sequence.size() >= 2) {
         std::size_t best_rank = merges_.size();

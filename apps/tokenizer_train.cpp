@@ -1,6 +1,8 @@
 #include "mini_gpt/bpe_tokenizer.hpp"
 #include "mini_gpt/cli.hpp"
 #include "mini_gpt/data_loader.hpp"
+#include "mini_gpt/dataset_cli.hpp"
+#include "mini_gpt/conversation.hpp"
 
 #include <cstddef>
 #include <filesystem>
@@ -22,6 +24,7 @@ void print_help() {
         << "  --progress-every <N>     Mostrar progreso cada N merges (defecto: 25)\n"
         << "  --overwrite             Autoriza sobrescribir la salida\n"
         << "  --help                  Muestra esta ayuda\n";
+    mini_gpt::print_dataset_help(std::cout);
 }
 
 std::size_t nonempty_lines(const std::string& text) {
@@ -46,7 +49,7 @@ int main(int argc, char** argv) {
             print_help();
             return 0;
         }
-        mini_gpt::cli::validate(
+        mini_gpt::validate_dataset_arguments(
             args,
             {"--help", "--overwrite"},
             {"--corpus", "--vocab-size", "--output", "--validation-ratio", "--progress-every"});
@@ -61,13 +64,55 @@ int main(int argc, char** argv) {
         if (validation_ratio < 0.0F || validation_ratio >= 1.0F) {
             throw std::invalid_argument("--validation-ratio debe estar entre 0 y 1, sin incluir 1");
         }
-        mini_gpt::cli::require_input_file(corpus_path);
         mini_gpt::cli::require_output_file(output_path, overwrite);
+        const auto input = mini_gpt::dataset_input(args, corpus_path);
+        if (input.parquet || input.tsv) {
+            mini_gpt::ArticleDataset dataset;
+            if(input.tsv) {
+                auto tsv=mini_gpt::load_tsv_dataset(input.options,input.comments);
+                mini_gpt::print_tsv_stats(std::cout,tsv);dataset=std::move(tsv.documents);
+            } else {dataset=mini_gpt::load_parquet_dataset(input.options,input.articles);mini_gpt::print_article_stats(std::cout,dataset);}
+            mini_gpt::BPETokenizer tokenizer(vocab_size);
+            tokenizer.train_segments(mini_gpt::article_text_segments(dataset.training), [&](std::size_t learned, std::size_t target) {
+                if (learned % progress_every == 0 || learned == target)
+                    std::cout << "  merges=" << learned << '/' << target << '\n';
+            });
+            for (const auto* split : {&dataset.training, &dataset.validation, &dataset.test})
+                for (const auto& article : *split)
+                    if (tokenizer.decode(tokenizer.encode_text(article.text)) != article.text)
+                        throw std::runtime_error("Article byte roundtrip failed");
+            tokenizer.save(output_path);
+            std::cout << "BPE trained exclusively on training articles. Vocabulary=" << tokenizer.vocab_size()
+                      << " merges=" << tokenizer.merges().size() << " requested=" << vocab_size
+                      << "\nencode/decode: correct\nSaved: " << output_path.string() << '\n';
+            return 0;
+        }
+        if (input.conversational) {
+            const auto dataset = mini_gpt::load_conversation_dataset(input.options);
+            mini_gpt::print_dataset_stats(std::cout, dataset);
+            const auto segments = mini_gpt::conversation_text_segments(dataset.training);
+            mini_gpt::BPETokenizer tokenizer(vocab_size);
+            tokenizer.train_segments(segments, [&](std::size_t learned, std::size_t target) {
+                if (learned % progress_every == 0 || learned == target)
+                    std::cout << "  merges=" << learned << '/' << target << '\n';
+            });
+            for (const auto* split : {&dataset.training, &dataset.validation, &dataset.test}) {
+                for (const auto& conversation : *split) {
+                    for (const auto& message : conversation.messages)
+                        if (tokenizer.decode(tokenizer.encode_text(message.content)) != message.content)
+                            throw std::runtime_error("Conversation byte roundtrip failed");
+                }
+            }
+            tokenizer.save(output_path);
+            std::cout << "BPE trained exclusively on training conversations. Vocabulary=" << tokenizer.vocab_size()
+                      << " template=" << mini_gpt::conversation_template << "\nSaved: " << output_path.string() << '\n';
+            return 0;
+        }
 
         const std::string corpus = mini_gpt::read_utf8_file(corpus_path);
-        const auto split = validation_ratio == 0.0F
+        const auto split = input.options.validation_ratio == 0.0
             ? mini_gpt::CorpusSplit{corpus, ""}
-            : mini_gpt::split_corpus_utf8(corpus, validation_ratio);
+            : mini_gpt::split_corpus_utf8(corpus, input.options.validation_ratio);
         std::cout << "Corpus: " << corpus_path.string()
                   << "\nBytes: " << corpus.size()
                   << "\nPuntos de código UTF-8: " << mini_gpt::utf8_codepoint_count(corpus)

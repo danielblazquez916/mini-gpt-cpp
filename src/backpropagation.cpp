@@ -1,4 +1,5 @@
 #include "mini_gpt/backpropagation.hpp"
+#include "mini_gpt/segments.hpp"
 
 #include "mini_gpt/cross_entropy.hpp"
 #include "mini_gpt/gpt.hpp"
@@ -167,7 +168,9 @@ EmbeddingGradients embedding_backward(
     std::span<const std::uint32_t> token_ids,
     std::size_t batch_size,
     std::size_t seq_len,
-    const Tensor& output_gradient) {
+    const Tensor& output_gradient,
+    std::span<const std::uint32_t> segment_starts) {
+    validate_segments(segment_starts, batch_size, seq_len);
     const std::size_t dimension = embedding.embedding_dim();
     if (seq_len > embedding.max_seq_len() ||
         (batch_size != 0 && seq_len > std::numeric_limits<std::size_t>::max() / batch_size) ||
@@ -194,7 +197,7 @@ EmbeddingGradients embedding_backward(
         seq_len,
         dimension,
         embedding.vocab_size(),
-        embedding.max_seq_len());
+        embedding.max_seq_len(), segment_starts.empty() ? nullptr : segment_starts.data());
     return gradients;
 #else
     for (std::size_t batch = 0; batch < batch_size; ++batch) {
@@ -207,7 +210,8 @@ EmbeddingGradients embedding_backward(
             for (std::size_t i = 0; i < dimension; ++i) {
                 const float gradient = output_gradient.data()[index * dimension + i];
                 gradients.token_embeddings.data()[id * dimension + i] += gradient;
-                gradients.positional_embeddings.data()[position * dimension + i] += gradient;
+                const auto start = segment_starts.empty() ? 0 : segment_starts[index];
+                gradients.positional_embeddings.data()[(position - start) * dimension + i] += gradient;
             }
         }
     }
@@ -215,16 +219,28 @@ EmbeddingGradients embedding_backward(
 #endif
 }
 
+namespace {
+AttentionBackwardResult attention_backward_cached(const CausalSelfAttention& attention,
+    const Tensor& input, const Tensor& output_gradient, const AttentionForwardResult& forward);
+}
+
 AttentionBackwardResult attention_backward(
     const CausalSelfAttention& attention,
     const Tensor& input,
-    const Tensor& output_gradient) {
+    const Tensor& output_gradient,
+    std::span<const std::uint32_t> segment_starts) {
     if (input.rank() != 3 || input.shape()[2] != attention.embedding_dim() ||
         output_gradient.shape() != input.shape()) {
         throw std::invalid_argument("Incompatible shapes in attention backward");
     }
 
-    const auto forward = attention.forward_with_details(input, false);
+    const auto forward = attention.forward_with_details(input, false, segment_starts);
+    return attention_backward_cached(attention, input, output_gradient, forward);
+}
+
+namespace {
+AttentionBackwardResult attention_backward_cached(const CausalSelfAttention& attention,
+    const Tensor& input, const Tensor& output_gradient, const AttentionForwardResult& forward) {
     auto output_backward =
         linear_backward(forward.context, attention.output_weights(), output_gradient);
     const std::size_t batch_size = input.shape()[0];
@@ -350,6 +366,7 @@ AttentionBackwardResult attention_backward(
             std::move(value_backward.weight_gradient),
             std::move(output_backward.weight_gradient)}};
 }
+} // namespace
 
 namespace {
 
@@ -422,14 +439,16 @@ void accumulate(TransformerBlockGradients& target, const TransformerBlockGradien
 TransformerBlockBackwardResult transformer_block_backward(
     const TransformerBlock& block,
     const Tensor& input,
-    const Tensor& output_gradient) {
+    const Tensor& output_gradient,
+    std::span<const std::uint32_t> segment_starts) {
     if (input.rank() != 3 || input.shape()[2] != block.embedding_dim() ||
         output_gradient.shape() != input.shape()) {
         throw std::invalid_argument("Incompatible shapes in Transformer Block backward");
     }
 
     const Tensor normalized_attention = block.norm1().forward(input);
-    const Tensor residual = input + block.attention().forward(normalized_attention);
+    const auto attention_forward = block.attention().forward_with_details(normalized_attention, false, segment_starts);
+    const Tensor residual = input + attention_forward.output;
     const Tensor normalized_mlp = block.norm2().forward(residual);
     const Tensor hidden = linear_forward(normalized_mlp, block.fc1_weights());
     const Tensor activated = gelu(hidden);
@@ -442,7 +461,7 @@ TransformerBlockBackwardResult transformer_block_backward(
     const Tensor residual_gradient = output_gradient + norm2_backward.input_gradient;
 
     auto attention_backward_result =
-        attention_backward(block.attention(), normalized_attention, residual_gradient);
+        attention_backward_cached(block.attention(), normalized_attention, residual_gradient, attention_forward);
     auto norm1_backward =
         layer_norm_backward(block.norm1(), input, attention_backward_result.input_gradient);
     Tensor input_gradient = residual_gradient + norm1_backward.input_gradient;
@@ -462,21 +481,22 @@ float GPT::backward(
     std::size_t batch_size,
     std::size_t seq_len,
     std::span<const std::uint32_t> targets,
-    std::span<const std::uint8_t> mask) {
+    std::span<const std::uint8_t> mask,
+    std::span<const std::uint32_t> segment_starts,
+    double gradient_multiplier) {
     validate_parameters();
     std::vector<Tensor> block_inputs;
     block_inputs.reserve(blocks_.size());
-    Tensor hidden = embedding_.forward(token_ids, batch_size, seq_len);
+    Tensor hidden = embedding_.forward(token_ids, batch_size, seq_len, segment_starts);
     for (const TransformerBlock& block : blocks_) {
         block_inputs.push_back(std::move(hidden));
-        hidden = block.forward(block_inputs.back());
+        hidden = block.forward(block_inputs.back(), segment_starts);
     }
 
     const Tensor final_input = std::move(hidden);
     const Tensor features = final_norm_.forward(final_input);
     const Tensor logits = linear_forward(features, output_weights_);
-    const float loss = cross_entropy(logits, targets, mask);
-    const Tensor logits_gradient = cross_entropy_backward(logits, targets, mask);
+    auto [loss, logits_gradient] = cross_entropy_training(logits, targets, mask, gradient_multiplier);
 
     auto output_backward = linear_backward(features, output_weights_, logits_gradient);
     accumulate(gradients_.output_weights, output_backward.weight_gradient);
@@ -487,13 +507,13 @@ float GPT::backward(
 
     for (std::size_t layer = blocks_.size(); layer-- > 0;) {
         auto block_backward = transformer_block_backward(
-            blocks_[layer], block_inputs[layer], hidden);
+            blocks_[layer], block_inputs[layer], hidden, segment_starts);
         accumulate(gradients_.blocks[layer], block_backward.parameters);
         hidden = std::move(block_backward.input_gradient);
     }
 
     const auto embedding_gradients =
-        embedding_backward(embedding_, token_ids, batch_size, seq_len, hidden);
+        embedding_backward(embedding_, token_ids, batch_size, seq_len, hidden, segment_starts);
     accumulate(gradients_.embedding.token_embeddings, embedding_gradients.token_embeddings);
     accumulate(
         gradients_.embedding.positional_embeddings,

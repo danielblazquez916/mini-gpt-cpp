@@ -3,8 +3,12 @@
 #include "mini_gpt/cli.hpp"
 #include "mini_gpt/gpt.hpp"
 #include "mini_gpt/inference.hpp"
+#include "mini_gpt/conversation.hpp"
+#include "mini_gpt/training_state.hpp"
+#include "mini_gpt/tts.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -199,7 +203,7 @@ void print_help() {
         << "  --temperature <x>       Temperatura para sampling (defecto: 1.0)\n"
         << "  --max-tokens <N>        Máximo de tokens nuevos por turno (defecto: 16)\n"
         << "  --seed <N>              Semilla base de sampling (defecto: 42)\n"
-        << "  --mode <modo>           chat o completion (defecto: chat; continue es alias)\n"
+        << "  --mode <modo>           chat o completion (defecto: chat; article metadata: completion)\n"
         << "  --top-k <N>             Candidatos para sampling; 0 desactiva (defecto: 0)\n"
         << "  --repetition-penalty <x> Penalización de repetición (defecto: 1.0)\n"
         << "  --repetition-window <N> Tokens recientes penalizados; 0 = todo el contexto\n"
@@ -207,9 +211,18 @@ void print_help() {
         << "  --show-adjusted         Usar logits ajustados en vez de originales\n"
         << "  --prompt <texto>        Procesar un prompt una vez y salir\n"
         << "  --expected <texto>      Continuación esperada; evalúa sin generar\n"
+        << "  --system <texto>        Contexto system al comenzar cada conversación\n"
+        << "  --state <ruta>          Metadatos (defecto: <modelo>.data, si existe)\n"
+        << "  --tts off|fish         Voz opcional (defecto: off)\n"
+        << "  --fish-voice-id <id>    Voz para Fish Audio (defecto: Javier)\n"
+        << "                         Clave FISH_AUDIO_API_KEY en .env de la raíz ubicada desde el ejecutable\n"
+        << "  --fish-model <modelo>  s2.1-pro-free (defecto), s2.1-pro, s2-pro o drama-3\n"
+        << "  --fish-tag <[texto]>   Indicación expresiva inicial, por ejemplo [laughing]\n"
+        << "  --tts-show-text        Mostrar también la respuesta cuando se reproduce audio\n"
+        << "  --tts-streaming        Reproducir PCM a medida que llega el audio por HTTP\n"
         << "  --help                  Muestra esta ayuda\n\n"
         << "chat usa <|user|>, <|assistant|> y se detiene en <|eot|>.\n"
-        << "completion genera continuaciones sin añadir tokens especiales.\n"
+        << "completion genera continuaciones; los modelos article-v1 empiezan con <|end|>.\n"
         << "Comandos interactivos: /reset limpia el contexto; /exit termina.\n";
 }
 
@@ -225,14 +238,14 @@ int main(int argc, char** argv) {
         }
         mini_gpt::cli::validate(
             args,
-            {"--help", "--show-adjusted"},
+            {"--help", "--show-adjusted", "--tts-show-text", "--tts-streaming"},
             {"--model", "--tokenizer", "--strategy", "--temperature", "--max-tokens",
              "--seed", "--mode", "--top-k", "--repetition-penalty", "--repetition-window",
-             "--show-top", "--prompt", "--expected"});
+             "--show-top", "--prompt", "--expected", "--system", "--state", "--tts", "--fish-voice-id", "--fish-model", "--fish-tag"});
         const std::filesystem::path model_path = mini_gpt::cli::required(args, "--model");
         const std::filesystem::path tokenizer_path = mini_gpt::cli::required(args, "--tokenizer");
         const std::string strategy = mini_gpt::cli::value(args, "--strategy", "greedy");
-        const mini_gpt::ChatMode mode =
+        mini_gpt::ChatMode mode =
             mini_gpt::parse_chat_mode(mini_gpt::cli::value(args, "--mode", "chat"));
         if (strategy != "greedy" && strategy != "sampling") {
             throw std::invalid_argument("--strategy debe ser greedy o sampling");
@@ -263,12 +276,46 @@ int main(int argc, char** argv) {
         const bool show_adjusted = mini_gpt::cli::has(args, "--show-adjusted");
         const std::string prompt_argument = mini_gpt::cli::value(args, "--prompt", "");
         const std::string expected = mini_gpt::cli::value(args, "--expected", "");
+        const std::string system = mini_gpt::cli::value(args, "--system", "");
+        if (!system.empty() && mode != mini_gpt::ChatMode::chat)
+            throw std::invalid_argument("--system requires chat mode");
         if (!expected.empty() && prompt_argument.empty()) {
             throw std::invalid_argument("--expected requiere también --prompt");
         }
+        const auto tts = mini_gpt::cli::value(args, "--tts", "off");
+        if (tts != "off" && tts != "fish") throw std::invalid_argument("--tts debe ser off o fish");
+        bool voice_enabled = tts == "fish";
+        std::unique_ptr<mini_gpt::speech::Provider> voice;
+        const auto voice_id = mini_gpt::cli::value(args, "--fish-voice-id", "");
+        const auto fish_model = mini_gpt::cli::value(args, "--fish-model", "s2.1-pro-free");
+        const auto fish_tag = mini_gpt::cli::value(args, "--fish-tag", "");
+        if (mini_gpt::cli::has(args, "--fish-tag")) {
+            if (!voice_enabled) throw std::invalid_argument("--fish-tag requiere --tts fish.");
+            mini_gpt::speech::validate_fish_tag(fish_tag);
+        }
+        const bool voice_stream = mini_gpt::cli::has(args, "--tts-streaming");
+        const bool voice_text = mini_gpt::cli::has(args, "--tts-show-text");
 
         const BPETokenizer tokenizer = BPETokenizer::load(tokenizer_path);
         const GPT model = GPT::load(model_path);
+        const auto state_path = mini_gpt::cli::value(args, "--state", model_path.string() + ".data");
+        if (mini_gpt::cli::has(args, "--state")) mini_gpt::cli::require_input_file(state_path);
+        bool article_model = false;
+        if (std::filesystem::exists(state_path)) {
+            const auto state = mini_gpt::load_training_state(state_path);
+            if (const auto found = state.configuration.find("template"); found != state.configuration.end())
+                article_model = found->second == "mini-gpt-article-v1";
+            if (const auto found = state.configuration.find("tokenizer_fingerprint");
+                found != state.configuration.end() && found->second != mini_gpt::file_fingerprint(tokenizer_path))
+                throw std::invalid_argument("Tokenizer does not match the trained model metadata");
+            if (const auto found = state.configuration.find("model_fingerprint");
+                found != state.configuration.end() && found->second != mini_gpt::file_fingerprint(model_path))
+                throw std::invalid_argument("Model does not match checkpoint metadata");
+        }
+        if (article_model && !mini_gpt::cli::has(args, "--mode")) mode = mini_gpt::ChatMode::completion;
+        if (!system.empty() && mode != mini_gpt::ChatMode::chat) throw std::invalid_argument("--system requires chat mode");
+        config.stop_condition = mode == mini_gpt::ChatMode::chat
+            ? mini_gpt::StopCondition::end_of_turn : mini_gpt::StopCondition::end_of_conversation;
         if (tokenizer.vocab_size() != model.vocab_size()) {
             throw std::invalid_argument("El vocabulario no es compatible con el modelo");
         }
@@ -280,8 +327,10 @@ int main(int argc, char** argv) {
         }
 
         const auto process_prompt = [&](const std::string& input, std::vector<TokenId>& context) {
-            const std::string prompt = mini_gpt::build_chat_prompt(mode, input);
-            const auto prompt_ids = tokenizer.encode(prompt);
+            if (article_model && mode == mini_gpt::ChatMode::completion && context.empty()) context.push_back(BPETokenizer::end_id);
+            const auto prompt_ids = mode == mini_gpt::ChatMode::chat
+                ? mini_gpt::encode_chat_turn(tokenizer, input, context.empty() ? system : "")
+                : article_model ? tokenizer.encode_text(input) : tokenizer.encode(input);
             context.insert(context.end(), prompt_ids.begin(), prompt_ids.end());
             if (context.size() > model.max_seq_len()) {
                 context.erase(context.begin(), context.begin() + (context.size() - model.max_seq_len()));
@@ -291,18 +340,53 @@ int main(int argc, char** argv) {
                     tokenizer, model, context, show_top, show_adjusted, config);
             }
             if (!expected.empty()) {
-                const auto expected_ids = tokenizer.encode(expected);
+                const auto expected_ids = mode == mini_gpt::ChatMode::chat
+                    ? mini_gpt::encode_assistant_body(tokenizer, expected)
+                    : article_model ? tokenizer.encode_text(expected) : tokenizer.encode(expected);
                 print_continuation_evaluation(
                     tokenizer,
                     mini_gpt::evaluate_continuation(model, context, expected_ids));
-                return std::vector<TokenId>{};
+                return;
             }
+            using Clock = std::chrono::steady_clock;
+            const auto generation_start = Clock::now();
             const auto generated = model.generate(context, config);
+            const auto generation_ms = std::chrono::duration<double, std::milli>(Clock::now() - generation_start).count();
+            if (mode == mini_gpt::ChatMode::chat) mini_gpt::append_generated_chat_turn(tokenizer, context, generated);
+            else {
+                context.insert(context.end(), generated.begin(), generated.end());
+                if (article_model && !generated.empty() && generated.back() == BPETokenizer::end_id) context.clear();
+            }
+            if (context.size() > model.max_seq_len())
+                context.erase(context.begin(), context.begin() + (context.size() - model.max_seq_len()));
+
             const std::string text = tokenizer.decode(generated);
-            const std::string printable_text = is_valid_utf8(text) ? text : escape_text(text);
-            std::cout << (mode == mini_gpt::ChatMode::chat ? "asistente> " : "continuación> ")
-                      << printable_text << '\n';
-            return generated;
+            const auto label = mode == mini_gpt::ChatMode::chat ? "asistente> " : "continuación> ";
+            const auto print_text = [&] {
+                std::cout << label << (is_valid_utf8(text) ? text : escape_text(text)) << '\n';
+            };
+            if (!voice_enabled) {
+                print_text();
+                return;
+            }
+            try {
+                if (!voice) voice = mini_gpt::speech::system_fish_provider(voice_id, fish_model, fish_tag);
+                auto output = mini_gpt::speech::system_pcm_output();
+                const auto speech_start = Clock::now();
+                const auto timing = mini_gpt::speech::speak(voice.get(), output.get(), text, voice_stream);
+                if (voice_text) print_text();
+                else std::cout << label << (timing.spoken ? "[audio]" : "[sin texto para voz]") << '\n';
+                std::cerr << "Voz ms generación=" << generation_ms << " primer_audio=" << timing.first_audio_ms
+                    << " síntesis=" << timing.synthesis_ms << " inicio_reproducción="
+                    << (timing.spoken ? std::chrono::duration<double, std::milli>(speech_start - generation_start).count() +
+                        timing.playback_start_ms : 0.0)
+                    << " total=" << std::chrono::duration<double, std::milli>(Clock::now() - generation_start).count() << '\n';
+            } catch (const std::exception& error) {
+                voice.reset();
+                voice_enabled = false;
+                std::cerr << "Voz: " << error.what() << " La conversación continúa en texto.\n";
+                print_text();
+            }
         };
 
         if (!prompt_argument.empty()) {
@@ -338,11 +422,7 @@ int main(int argc, char** argv) {
 
             config.seed = static_cast<std::uint32_t>(
                 mini_gpt::cli::size_value(args, "--seed", 42, 0) + turn);
-            const auto generated = process_prompt(input, context);
-            context.insert(context.end(), generated.begin(), generated.end());
-            if (context.size() > model.max_seq_len()) {
-                context.erase(context.begin(), context.begin() + (context.size() - model.max_seq_len()));
-            }
+            process_prompt(input, context);
             ++turn;
         }
     } catch (const std::exception& error) {

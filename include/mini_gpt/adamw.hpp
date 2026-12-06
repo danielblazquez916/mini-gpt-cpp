@@ -44,6 +44,8 @@ public:
     explicit AdamW(AdamWParameters parameters, AdamWConfig config = {});
 
     void step();
+    // Change only the effective rate, preserving parameters, moments and step count.
+    void set_learning_rate(float learning_rate);
 
     void save(const std::filesystem::path& path) const;
     [[nodiscard]] static AdamW load(const std::filesystem::path& path, GPT& model);

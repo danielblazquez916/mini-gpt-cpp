@@ -27,6 +27,11 @@ struct ShiftedTokens {
     std::span<const std::uint32_t> targets,
     std::span<const std::uint8_t> mask = {});
 
+// The reported loss is the unscaled masked mean. Only its derivative is scaled.
+[[nodiscard]] std::pair<float, Tensor> cross_entropy_training(
+    const Tensor& logits, std::span<const std::uint32_t> targets,
+    std::span<const std::uint8_t> mask, double gradient_multiplier);
+
 [[nodiscard]] float perplexity(float loss);
 
 }  // namespace mini_gpt

@@ -70,6 +70,18 @@ std::size_t peak_live_device_bytes() {
     return peak_live_bytes;
 }
 
+void trim_device_cache(std::size_t max_unused) {
+    std::lock_guard<std::mutex> lock(pool_mutex);
+    if (allocated_bytes - live_bytes <= max_unused) return;
+    for (auto& [bytes, blocks] : free_blocks) {
+        while (!blocks.empty() && allocated_bytes - live_bytes > max_unused) {
+            check_cuda(cudaFree(blocks.back()), "release unused CUDA pool block");
+            blocks.pop_back();
+            allocated_bytes -= bytes;
+        }
+    }
+}
+
 void reset_peak_live_device_bytes() {
     std::lock_guard<std::mutex> lock(pool_mutex);
     peak_live_bytes = live_bytes;

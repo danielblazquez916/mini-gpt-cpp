@@ -104,8 +104,9 @@ float cross_entropy(
         for (std::size_t token = 0; token < vocab_size; ++token) {
             exponential_sum += std::exp(static_cast<double>(logit_data[offset + token]) - maximum);
         }
-        const double log_sum_exp = maximum + std::log(exponential_sum);
-        total_loss += log_sum_exp - static_cast<double>(logit_data[offset + targets[position]]);
+        // Subtract the target before adding log(sum): a huge common offset must cancel exactly.
+        total_loss += std::log(exponential_sum) +
+            (maximum - static_cast<double>(logit_data[offset + targets[position]]));
         ++valid_positions;
     }
 
@@ -208,6 +209,38 @@ Tensor cross_entropy_backward(
     }
     return gradient;
 #endif
+}
+
+std::pair<float, Tensor> cross_entropy_training(
+    const Tensor& logits, std::span<const std::uint32_t> targets,
+    std::span<const std::uint8_t> mask, double multiplier) {
+    if (!std::isfinite(multiplier) || multiplier <= 0)
+        throw std::invalid_argument("Gradient multiplier must be finite and positive");
+#ifdef MINI_GPT_ENABLE_CUDA
+    if (logits.rank() != 3 || !logits.shape()[2] ||
+        targets.size() != logits.shape()[0] * logits.shape()[1] ||
+        (!mask.empty() && mask.size() != targets.size()))
+        throw std::invalid_argument("Invalid training loss dimensions");
+    const auto vocab = logits.shape()[2];
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        if (!mask.empty() && mask[i] > 1) throw std::invalid_argument("Non-binary mask");
+        if (!mask.empty() && !mask[i]) continue;
+        if (targets[i] >= vocab) throw std::out_of_range("Invalid target token");
+        ++count;
+    }
+    if (!count) throw std::invalid_argument("Cross-Entropy requires at least one valid position");
+    Tensor gradient = Tensor::zeros(logits.shape());
+    const auto loss = cuda::cross_entropy(logits.raw_data(), targets.data(), mask.empty() ? nullptr : mask.data(),
+        gradient.raw_data(), logits.shape()[0], logits.shape()[1], vocab, count, multiplier);
+    if (!std::isfinite(loss)) throw std::overflow_error("Nonfinite logits at a supervised position");
+#else
+    const auto loss = cross_entropy(logits, targets, mask);
+    Tensor gradient = cross_entropy_backward(logits, targets, mask);
+    if (multiplier != 1)
+        for (auto& value : gradient.data()) value = static_cast<float>(value * multiplier);
+#endif
+    return {loss, std::move(gradient)};
 }
 
 float perplexity(float loss) {

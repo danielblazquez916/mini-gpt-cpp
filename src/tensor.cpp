@@ -191,7 +191,7 @@ std::size_t Tensor::rank() const noexcept {
 std::span<float> Tensor::data() noexcept {
 #ifdef MINI_GPT_ENABLE_CUDA
     cuda::sync_host(data_.data());
-    cuda::mark_host_modified(data_.data());
+    cuda::mark_host_modified(data_.data(), true);
 #endif
     return std::span<float>(data_);
 }
@@ -214,7 +214,7 @@ const float* Tensor::raw_data() const noexcept {
 float& Tensor::at(std::initializer_list<std::size_t> indices) {
 #ifdef MINI_GPT_ENABLE_CUDA
     cuda::sync_host(data_.data());
-    cuda::mark_host_modified(data_.data());
+    cuda::mark_host_modified(data_.data(), true);
 #endif
     return data_[offset(indices)];
 }

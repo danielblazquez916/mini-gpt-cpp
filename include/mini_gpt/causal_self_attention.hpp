@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <span>
 
 namespace mini_gpt {
 
@@ -26,10 +27,11 @@ public:
         std::size_t num_heads = 4,
         std::uint32_t seed = 42);
 
-    [[nodiscard]] Tensor forward(const Tensor& input) const;
+    [[nodiscard]] Tensor forward(const Tensor& input, std::span<const std::uint32_t> segment_starts = {}) const;
     [[nodiscard]] AttentionForwardResult forward_with_details(
         const Tensor& input,
-        bool include_logits = true) const;
+        bool include_logits = true,
+        std::span<const std::uint32_t> segment_starts = {}) const;
     [[nodiscard]] AttentionForwardResult forward_from_qkv(
         const Tensor& queries,
         const Tensor& keys,
@@ -63,7 +65,8 @@ private:
         Tensor queries,
         Tensor keys,
         Tensor values,
-        bool include_logits) const;
+        bool include_logits,
+        std::span<const std::uint32_t> segment_starts = {}) const;
     void validate_parameter_shapes() const;
 
     std::size_t embedding_dim_;

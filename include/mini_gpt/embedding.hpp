@@ -28,7 +28,8 @@ public:
     [[nodiscard]] Tensor forward(
         std::span<const TokenId> token_ids,
         std::size_t batch_size,
-        std::size_t seq_len) const;
+        std::size_t seq_len,
+        std::span<const std::uint32_t> segment_starts = {}) const;
 
     void save(const std::filesystem::path& path) const;
     [[nodiscard]] static Embedding load(const std::filesystem::path& path);

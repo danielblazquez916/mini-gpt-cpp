@@ -7,6 +7,8 @@
 AGENTS.md
 **/AGENTS.md
 
+/tests/data/
+
 # Build directories
 build/
 build-*/

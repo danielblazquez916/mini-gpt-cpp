@@ -23,7 +23,7 @@ public:
         std::uint32_t seed = 42,
         float epsilon = 1.0e-5F);
 
-    [[nodiscard]] Tensor forward(const Tensor& input) const;
+    [[nodiscard]] Tensor forward(const Tensor& input, std::span<const std::uint32_t> segment_starts = {}) const;
 
     void save(const std::filesystem::path& path) const;
     [[nodiscard]] static TransformerBlock load(const std::filesystem::path& path);

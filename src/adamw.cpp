@@ -2,6 +2,7 @@
 
 #ifdef MINI_GPT_ENABLE_CUDA
 #include "mini_gpt/cuda/backward.cuh"
+#include "mini_gpt/cuda/engine.cuh"
 #endif
 
 #include <algorithm>
@@ -170,7 +171,7 @@ double gradient_global_norm(const AdamWParameters& parameters) {
 #else
         for (const float value : binding.gradient->data()) {
             if (!std::isfinite(value)) {
-                throw std::runtime_error("Non-finite gradient in " + binding.name);
+                throw std::overflow_error("Non-finite gradient in " + binding.name);
             }
             squared_sum += static_cast<double>(value) * value;
         }
@@ -181,10 +182,10 @@ double gradient_global_norm(const AdamWParameters& parameters) {
     if (!std::isfinite(norm)) {
         for (const AdamWParameter& binding : parameters) {
             if (!cuda::all_finite(binding.gradient->raw_data(), binding.gradient->size())) {
-                throw std::runtime_error("Non-finite gradient in " + binding.name);
+                throw std::overflow_error("Non-finite gradient in " + binding.name);
             }
         }
-        throw std::runtime_error("Non-finite global gradient norm");
+        throw std::overflow_error("Non-finite global gradient norm");
     }
     return norm;
 #else
@@ -377,6 +378,12 @@ AdamW AdamW::load(const std::filesystem::path& path, AdamWParameters parameters)
     return optimizer;
 }
 
+void AdamW::set_learning_rate(float learning_rate) {
+    AdamWConfig updated = config_;
+    updated.learning_rate = learning_rate;
+    config_ = validate_config(updated);
+}
+
 const AdamWConfig& AdamW::config() const noexcept {
     return config_;
 }
@@ -409,6 +416,10 @@ void AdamW::initialize_states() {
 }
 
 void AdamW::validate_before_step() const {
+#ifdef MINI_GPT_ENABLE_CUDA
+    std::vector<std::pair<const float*, std::size_t>> arrays;
+    if (cuda::engine() != cuda::Engine::reference) arrays.reserve(parameters_.size() * 2);
+#endif
     if (states_.size() != parameters_.size()) {
         throw std::logic_error("AdamW state does not match parameter count");
     }
@@ -420,11 +431,14 @@ void AdamW::validate_before_step() const {
             throw std::logic_error("AdamW state dimensions do not match parameters");
         }
 #ifdef MINI_GPT_ENABLE_CUDA
-        if (!cuda::all_finite(binding.parameter->raw_data(), binding.parameter->size())) {
-            throw std::runtime_error("Non-finite parameter in " + binding.name);
-        }
-        if (!cuda::all_finite(binding.gradient->raw_data(), binding.gradient->size())) {
-            throw std::runtime_error("Non-finite gradient in " + binding.name);
+        if (cuda::engine() == cuda::Engine::reference) {
+            if (!cuda::all_finite(binding.parameter->raw_data(), binding.parameter->size()))
+                throw std::runtime_error("Non-finite parameter in " + binding.name);
+            if (!cuda::all_finite(binding.gradient->raw_data(), binding.gradient->size()))
+                throw std::overflow_error("Non-finite gradient in " + binding.name);
+        } else {
+            arrays.emplace_back(binding.parameter->raw_data(), binding.parameter->size());
+            arrays.emplace_back(binding.gradient->raw_data(), binding.gradient->size());
         }
 #else
         for (const float value : binding.parameter->data()) {
@@ -434,11 +448,15 @@ void AdamW::validate_before_step() const {
         }
         for (const float value : binding.gradient->data()) {
             if (!std::isfinite(value)) {
-                throw std::runtime_error("Non-finite gradient in " + binding.name);
+                throw std::overflow_error("Non-finite gradient in " + binding.name);
             }
         }
 #endif
     }
+#ifdef MINI_GPT_ENABLE_CUDA
+    if (!arrays.empty() && !cuda::all_finite(arrays))
+        throw std::runtime_error("AdamW rejected nonfinite parameters or gradients before writing any state");
+#endif
 }
 
 }  // namespace mini_gpt

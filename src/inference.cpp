@@ -10,7 +10,9 @@ namespace {
 
 std::vector<TokenProbability> ranked_probabilities(
     const GPT& model,
-    std::span<const std::uint32_t> context) {
+    std::span<const std::uint32_t> context,
+    double* target_loss = nullptr,
+    std::uint32_t target = 0) {
     if (context.empty()) {
         throw std::invalid_argument("Probability analysis requires a non-empty context");
     }
@@ -19,6 +21,12 @@ std::vector<TokenProbability> ranked_probabilities(
     const auto last_logits = logits.data().subspan(
         (context.size() - 1) * model.vocab_size(), model.vocab_size());
     const auto probabilities = GPT::softmax(last_logits, 1.0F);
+    if (target_loss != nullptr) {
+        const double maximum = *std::max_element(last_logits.begin(), last_logits.end());
+        double sum = 0;
+        for (float value : last_logits) sum += std::exp(static_cast<double>(value) - maximum);
+        *target_loss = std::log(sum) + (maximum - static_cast<double>(last_logits[target]));
+    }
     std::vector<TokenProbability> ranked;
     ranked.reserve(probabilities.size());
     for (std::size_t i = 0; i < probabilities.size(); ++i) {
@@ -73,16 +81,17 @@ ContinuationEvaluation evaluate_continuation(
             : 0;
         const auto context = std::span<const std::uint32_t>(
             sequence.data() + start, context_size - start);
-        const auto ranked = ranked_probabilities(model, context);
         const std::uint32_t target = expected[index];
         if (target >= model.vocab_size()) {
             throw std::out_of_range("Expected token ID is outside the vocabulary");
         }
+        double target_loss = 0;
+        const auto ranked = ranked_probabilities(model, context, &target_loss, target);
         const auto target_it = std::find_if(
             ranked.begin(), ranked.end(), [&](const auto& item) { return item.id == target; });
         const float probability = target_it->probability;
         evaluation.tokens.push_back(TokenProbability{target, probability, target_it->rank});
-        evaluation.loss -= std::log(std::max<double>(probability, 1.0e-300));
+        evaluation.loss += target_loss;
     }
     evaluation.loss /= expected.size();
     return evaluation;
